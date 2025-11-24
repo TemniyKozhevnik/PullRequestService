@@ -161,16 +161,22 @@ func (db *DB) SetActive(ctx context.Context, user_id string, is_active bool) (*t
 }
 
 func (db *DB) CreatePullRequest(ctx context.Context, pull_request_id, pull_request_name, author_id string) (*types.PR, error) {
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
 	query := `
 		SELECT user_id, team_name, is_active FROM users
 		WHERE user_id = ($1)
 	`
 
-	row := db.Pool.QueryRow(ctx, query, author_id)
+	row := tx.QueryRow(ctx, query, author_id)
 
 	user := &types.User{}
 
-	err := row.Scan(&user.UserID, &user.TeamName, &user.IsActive)
+	err = row.Scan(&user.UserID, &user.TeamName, &user.IsActive)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, fmt.Errorf("author not found")
@@ -188,7 +194,7 @@ func (db *DB) CreatePullRequest(ctx context.Context, pull_request_id, pull_reque
 		WHERE user_id != ($1) and team_name = ($2)
 	`
 
-	rows, err := db.Pool.Query(ctx, query, author_id, user.TeamName)
+	rows, err := tx.Query(ctx, query, author_id, user.TeamName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get team members: %w", err)
 	}
@@ -215,7 +221,7 @@ func (db *DB) CreatePullRequest(ctx context.Context, pull_request_id, pull_reque
 		VALUES ($1, $2, $3, $4)
 	`
 
-	_, err = db.Pool.Exec(ctx, query, pull_request_id, pull_request_name, author_id, "OPEN")
+	_, err = tx.Exec(ctx, query, pull_request_id, pull_request_name, author_id, "OPEN")
 	if err != nil {
 		if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23505" {
 			return nil, fmt.Errorf("pull request already exists")
@@ -230,10 +236,14 @@ func (db *DB) CreatePullRequest(ctx context.Context, pull_request_id, pull_reque
 	`
 
 	for _, user := range members {
-		_, err = db.Pool.Exec(ctx, query, pull_request_id, user)
+		_, err = tx.Exec(ctx, query, pull_request_id, user)
 		if err != nil {
 			return nil, fmt.Errorf("failed to add reviewer: %s, error: %w", user, err)
 		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
 	}
 
 	pr := &types.PR{
@@ -303,12 +313,18 @@ func (db *DB) SetMerge(ctx context.Context, pull_request_id string) (*types.PR_M
 }
 
 func (db *DB) Reassign(ctx context.Context, pull_request_id, old_reviewer_id string) (*types.PR, string, error) {
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
 	query := `
 		SELECT user_id FROM users
 		WHERE user_id = ($1);
 	`
 	var userID string
-	err := db.Pool.QueryRow(ctx, query, old_reviewer_id).Scan(&userID)
+	err = tx.QueryRow(ctx, query, old_reviewer_id).Scan(&userID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, "", fmt.Errorf("user not found")
@@ -322,7 +338,7 @@ func (db *DB) Reassign(ctx context.Context, pull_request_id, old_reviewer_id str
 		WHERE pull_request_id = ($1)
 	`
 
-	row := db.Pool.QueryRow(ctx, query, pull_request_id)
+	row := tx.QueryRow(ctx, query, pull_request_id)
 
 	pr := &types.PR{}
 
@@ -344,7 +360,7 @@ func (db *DB) Reassign(ctx context.Context, pull_request_id, old_reviewer_id str
 		WHERE pr_id = ($1)
 	`
 
-	rows, err := db.Pool.Query(ctx, query, pull_request_id)
+	rows, err := tx.Query(ctx, query, pull_request_id)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to get reviewers: %w", err)
 	}
@@ -376,7 +392,7 @@ func (db *DB) Reassign(ctx context.Context, pull_request_id, old_reviewer_id str
 		WHERE user_id = ($1)
 	`
 
-	row = db.Pool.QueryRow(ctx, query, pr.Author_id)
+	row = tx.QueryRow(ctx, query, pr.Author_id)
 
 	author := &types.User{}
 
@@ -390,7 +406,7 @@ func (db *DB) Reassign(ctx context.Context, pull_request_id, old_reviewer_id str
 		WHERE user_id != ($1) and team_name = ($2)
 	`
 
-	rows, err = db.Pool.Query(ctx, query, author.UserID, author.TeamName)
+	rows, err = tx.Query(ctx, query, author.UserID, author.TeamName)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to get team members: %w", err)
 	}
@@ -426,9 +442,13 @@ func (db *DB) Reassign(ctx context.Context, pull_request_id, old_reviewer_id str
 		WHERE user_id = ($2);
 	`
 
-	_, err = db.Pool.Exec(ctx, query, newMember, old_reviewer_id)
+	_, err = tx.Exec(ctx, query, newMember, old_reviewer_id)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to update old reviewer: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", fmt.Errorf("commit tx: %w", err)
 	}
 
 	pr.Assigned_reviewers = members
